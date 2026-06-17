@@ -94,7 +94,11 @@ class DatabaseService {
 
   public addSpectrum(spectrum: Omit<Spectrum, 'createdAt' | 'updatedAt' | 'id'>): Spectrum {
     const db = this.load()
-    const id = `sp-${String(db.spectra.length + 1).padStart(3, '0')}`
+    const maxNum = db.spectra.reduce((max, s) => {
+      const m = /^sp-(\d+)$/.exec(s.id)
+      return m ? Math.max(max, parseInt(m[1], 10)) : max
+    }, 0)
+    const id = `sp-${String(maxNum + 1).padStart(3, '0')}`
     const now = new Date().toISOString()
     const newSpectrum: Spectrum = {
       ...spectrum,

@@ -34,6 +34,38 @@ router.get('/', (req: Request, res: Response): void => {
   }
 })
 
+router.get('/library', (req: Request, res: Response): void => {
+  try {
+    const { type } = req.query
+    let spectra = dbService.getSpectra()
+    if (type && (type === 'IR' || type === 'RAMAN' || type === 'MS')) {
+      spectra = spectra.filter((s) => s.type === (type as SpectrumType))
+    }
+    const result = spectra
+      .map((s) => {
+        const data = dbService.getSpectrumData(s.dataFile)
+        return {
+          ...s,
+          x: data?.x || [],
+          y: data?.y || [],
+          xLabel: data?.xLabel,
+          yLabel: data?.yLabel,
+        }
+      })
+      .filter((s) => s.x.length > 0)
+    res.json({
+      success: true,
+      data: result,
+      total: result.length,
+    })
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: (error as Error).message,
+    })
+  }
+})
+
 router.get('/:id', (req: Request, res: Response): void => {
   try {
     const spectrum = dbService.getSpectrumById(req.params.id)
@@ -89,13 +121,25 @@ router.get('/:id/data', (req: Request, res: Response): void => {
 
 router.post('/', (req: Request, res: Response): void => {
   try {
-    const body = req.body as Partial<Spectrum>
-    if (!body.name || !body.type || !body.formula || !body.dataFile) {
+    const body = req.body as Partial<Spectrum> & {
+      data?: { x: number[]; y: number[]; xLabel?: string; yLabel?: string }
+    }
+    if (!body.name || !body.type || !body.formula) {
       res.status(400).json({
         success: false,
-        error: 'Missing required fields: name, type, formula, dataFile',
+        error: 'Missing required fields: name, type, formula',
       })
       return
+    }
+    let dataFile = body.dataFile
+    if (body.data) {
+      if (!dataFile) {
+        dataFile = `spectra/user_${Date.now()}.json`
+      }
+      dbService.saveSpectrumData(dataFile, body.data)
+    } else if (!dataFile) {
+      dataFile = `spectra/user_${Date.now()}.json`
+      dbService.saveSpectrumData(dataFile, { x: [], y: [] })
     }
     const created = dbService.addSpectrum({
       name: body.name,
@@ -104,8 +148,8 @@ router.post('/', (req: Request, res: Response): void => {
       molecularWeight: body.molecularWeight || 0,
       casNumber: body.casNumber || '',
       description: body.description || '',
-      dataFile: body.dataFile,
-      source: body.source || 'User',
+      dataFile,
+      source: body.source || '用户自建',
     })
     res.status(201).json({
       success: true,
@@ -121,7 +165,19 @@ router.post('/', (req: Request, res: Response): void => {
 
 router.put('/:id', (req: Request, res: Response): void => {
   try {
-    const updated = dbService.updateSpectrum(req.params.id, req.body)
+    const existing = dbService.getSpectrumById(req.params.id)
+    if (!existing) {
+      res.status(404).json({
+        success: false,
+        error: 'Spectrum not found',
+      })
+      return
+    }
+    const { data, ...updates } = req.body
+    if (data && Array.isArray(data.x) && Array.isArray(data.y)) {
+      dbService.saveSpectrumData(existing.dataFile, data)
+    }
+    const updated = dbService.updateSpectrum(req.params.id, updates)
     if (!updated) {
       res.status(404).json({
         success: false,
@@ -229,6 +285,97 @@ router.post('/upload', upload.single('file'), (req: Request, res: Response): voi
       data: result.data,
       format: result.format,
       metadata: preprocessService.getMetadata(result.data),
+    })
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: (error as Error).message,
+    })
+  }
+})
+
+router.post('/import', upload.array('files', 50), (req: Request, res: Response): void => {
+  try {
+    const files = (req.files as Express.Multer.File[]) || []
+    if (files.length === 0) {
+      res.status(400).json({
+        success: false,
+        error: 'No files uploaded',
+      })
+      return
+    }
+    const defaultType = (req.body.type as SpectrumType) || 'IR'
+    const logs: Array<{
+      filename: string
+      status: 'success' | 'error'
+      message: string
+      id?: string
+    }> = []
+    let successCount = 0
+    files.forEach((file, index) => {
+      try {
+        const content = file.buffer.toString('utf-8')
+        const filename = file.originalname
+        const result = fileParser.parseSpectrumFile(content, filename)
+        if (!result.success || !result.data) {
+          logs.push({
+            filename,
+            status: 'error',
+            message: result.error || '解析失败',
+          })
+          return
+        }
+        const validation = fileParser.validateSpectrumData(result.data)
+        if (!validation.valid) {
+          logs.push({
+            filename,
+            status: 'error',
+            message: validation.errors.join('; '),
+          })
+          return
+        }
+        const ext = filename.toLowerCase().split('.').pop() || ''
+        let guessedType: SpectrumType = defaultType
+        if (ext === 'msp' || ext === 'msi') {
+          guessedType = 'MS'
+        } else if (ext === 'jdx' || ext === 'dx') {
+          guessedType = defaultType
+        }
+        const baseName = filename.replace(/\.[^.]+$/, '')
+        const dataFile = `spectra/imported_${Date.now()}_${index}.json`
+        dbService.saveSpectrumData(dataFile, result.data)
+        const created = dbService.addSpectrum({
+          name: baseName,
+          type: guessedType,
+          formula: '',
+          molecularWeight: 0,
+          casNumber: '',
+          description: `批量导入自 ${filename}`,
+          dataFile,
+          source: '批量导入',
+        })
+        logs.push({
+          filename,
+          status: 'success',
+          message: `成功导入，共 ${result.data.x.length} 个数据点`,
+          id: created.id,
+        })
+        successCount++
+      } catch (err) {
+        logs.push({
+          filename: file.originalname,
+          status: 'error',
+          message: (err as Error).message,
+        })
+      }
+    })
+    res.status(201).json({
+      success: true,
+      data: {
+        logs,
+        successCount,
+        total: files.length,
+      },
     })
   } catch (error) {
     res.status(500).json({

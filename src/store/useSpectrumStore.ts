@@ -63,7 +63,7 @@ export interface SavedPipeline {
 export interface MatchParams {
   similarityThreshold: number
   topK: number
-  method: 'cosine' | 'euclidean' | 'pearson'
+  method: 'cosine' | 'euclidean' | 'pearson' | 'dot_product'
 }
 
 export interface SearchResult {

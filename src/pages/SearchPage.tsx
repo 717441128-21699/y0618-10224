@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, Settings, Database, Activity, FlaskConical, Sparkles } from 'lucide-react';
+import { Search, Settings, Database, Activity, FlaskConical, Sparkles, AlertCircle } from 'lucide-react';
 import SpectrumUpload from '@/components/spectrum/SpectrumUpload';
 import SpectrumCanvas from '@/components/spectrum/SpectrumCanvas';
 import { useSpectrumStore, type SpectrumStoreData } from '@/store/useSpectrumStore';
@@ -9,6 +9,7 @@ import { SpectrumTypeBadge } from '@/components/ui/SpectrumTypeBadge';
 import { cn, generateId } from '@/lib/utils';
 import Layout from '@/components/layout/Layout';
 import type { SpectrumData, SpectrumPoint } from '@/types/spectrum';
+import { searchLibrary } from '@/services/libraryService';
 
 type MatchingMethodKey = 'cosine' | 'euclidean' | 'pearson' | 'dot_product';
 
@@ -44,6 +45,7 @@ export default function SearchPage() {
   const [spectrumType, setSpectrumType] = useState<SpectrumType>('IR');
   const [topN, setTopN] = useState(10);
   const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   const hasSpectra = spectra.length > 0;
   const selectedSpectrum = spectra[0];
@@ -99,87 +101,31 @@ export default function SearchPage() {
   };
 
   const handleSearch = async () => {
-    if (!hasSpectra) return;
+    if (!hasSpectra || !selectedSpectrum) return;
     setIsSearching(true);
-
+    setSearchError(null);
     try {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-
-      const mockResults = [
-        {
-          id: '1',
-          spectrumId: 'acetone_ir',
-          name: '丙酮 (Acetone)',
-          casNumber: '67-64-1',
-          formula: 'C3H6O',
-          similarity: 0.9634,
-          spectrumType: 'IR' as SpectrumType,
-          wavelength: Array.from({ length: 100 }, (_, i) => 400 + i * 36),
-          intensity: Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.1) * 0.5 + 0.5),
-        },
-        {
-          id: '2',
-          spectrumId: 'ethanol_ir',
-          name: '乙醇 (Ethanol)',
-          casNumber: '64-17-5',
-          formula: 'C2H6O',
-          similarity: 0.8912,
-          spectrumType: 'IR' as SpectrumType,
-          wavelength: Array.from({ length: 100 }, (_, i) => 400 + i * 36),
-          intensity: Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.12 + 1) * 0.5 + 0.5),
-        },
-        {
-          id: '3',
-          spectrumId: 'methanol_ir',
-          name: '甲醇 (Methanol)',
-          casNumber: '67-56-1',
-          formula: 'CH4O',
-          similarity: 0.8245,
-          spectrumType: 'IR' as SpectrumType,
-          wavelength: Array.from({ length: 100 }, (_, i) => 400 + i * 36),
-          intensity: Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.08 + 2) * 0.5 + 0.5),
-        },
-        {
-          id: '4',
-          spectrumId: 'benzene_ir',
-          name: '苯 (Benzene)',
-          casNumber: '71-43-2',
-          formula: 'C6H6',
-          similarity: 0.7621,
-          spectrumType: 'IR' as SpectrumType,
-          wavelength: Array.from({ length: 100 }, (_, i) => 400 + i * 36),
-          intensity: Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.15 + 0.5) * 0.5 + 0.5),
-        },
-        {
-          id: '5',
-          spectrumId: 'caffeine_ir',
-          name: '咖啡因 (Caffeine)',
-          casNumber: '58-08-2',
-          formula: 'C8H10N4O2',
-          similarity: 0.7138,
-          spectrumType: 'IR' as SpectrumType,
-          wavelength: Array.from({ length: 100 }, (_, i) => 400 + i * 36),
-          intensity: Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.11 + 3) * 0.5 + 0.5),
-        },
-      ].slice(0, topN);
-
-      setSearchResults(
-        mockResults.map((r) => ({
-          id: r.id,
-          spectrumId: r.spectrumId,
-          name: r.name,
-          similarity: r.similarity,
-          metadata: {
-            casNumber: r.casNumber,
-            formula: r.formula,
-            spectrumType: r.spectrumType,
-            wavelength: r.wavelength,
-            intensity: r.intensity,
-          },
-        }))
+      const queryPoints: SpectrumPoint[] = selectedSpectrum.wavelength.map(
+        (x, i) => ({ x, y: selectedSpectrum.intensity[i] }),
       );
-
+      const hits = await searchLibrary(
+        queryPoints,
+        matchParams.method,
+        topN,
+        spectrumType,
+      );
+      if (hits.length === 0) {
+        setSearchError(
+          `未在谱库中找到 ${spectrumType} 类型的可比对谱图，请先在谱库管理中导入该类型谱图。`,
+        );
+        return;
+      }
+      setSearchResults(hits);
       navigate('/results');
+    } catch (e) {
+      setSearchError(
+        e instanceof Error ? e.message : '检索失败，请确认后端服务已启动',
+      );
     } finally {
       setIsSearching(false);
     }
@@ -306,18 +252,10 @@ export default function SearchPage() {
                   {matchingMethods.map((method) => (
                     <button
                       key={method.value}
-                      onClick={() =>
-                        setMatchParams({
-                          method: method.value === 'dot_product' ? 'cosine' : method.value,
-                        })
-                      }
+                      onClick={() => setMatchParams({ method: method.value })}
                       className={cn(
                         'w-full px-3 py-2 rounded-lg text-left transition-all border flex items-center justify-between',
-                        matchParams.method ===
-                          (method.value === 'dot_product' ? 'cosine' : method.value) &&
-                        method.value !== 'dot_product'
-                          ? 'bg-brand-500/10 text-brand-300 border-brand-500/20'
-                          : matchParams.method === 'cosine' && method.value === 'dot_product'
+                        matchParams.method === method.value
                           ? 'bg-brand-500/10 text-brand-300 border-brand-500/20'
                           : 'bg-slate-800/50 text-slate-400 border-slate-700/50 hover:bg-slate-700/50 hover:text-slate-200'
                       )}
@@ -389,6 +327,13 @@ export default function SearchPage() {
                 <p className="text-xs text-amber-400/80">
                   请先上传谱图文件后再进行检索
                 </p>
+              </div>
+            )}
+
+            {searchError && (
+              <div className="p-4 rounded-xl bg-red-500/5 border border-red-500/20 flex items-start gap-2">
+                <AlertCircle size={16} className="text-red-400 mt-0.5 shrink-0" />
+                <p className="text-xs text-red-300/90 leading-relaxed">{searchError}</p>
               </div>
             )}
           </div>

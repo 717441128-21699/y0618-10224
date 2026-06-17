@@ -1,4 +1,5 @@
 import { useState, useMemo } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   Search,
   Minus,
@@ -8,11 +9,42 @@ import {
   LineChart,
   ScanLine,
   X,
+  AlertCircle,
+  Trophy,
+  Hash,
+  Beaker,
+  ListChecks,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSpectrumStore } from '@/store/useSpectrumStore'
+import type { SearchResult } from '@/store/useSpectrumStore'
 import SpectrumCanvas from '@/components/spectrum/SpectrumCanvas'
+import { SimilarityBar } from '@/components/ui/SimilarityBar'
+import { ConfidenceBadge, type ConfidenceLevel } from '@/components/ui/ConfidenceBadge'
+import { SpectrumTypeBadge, type SpectrumType } from '@/components/ui/SpectrumTypeBadge'
 import type { SpectrumData, SpectrumPoint } from '@/types/spectrum'
+import { searchLibrary, type LibrarySearchHit } from '@/services/libraryService'
+
+type MatchingMethodKey = 'cosine' | 'euclidean' | 'pearson' | 'dot_product'
+
+const spectrumTypes: { value: SpectrumType; label: string }[] = [
+  { value: 'IR', label: '红外光谱' },
+  { value: 'RAMAN', label: '拉曼光谱' },
+  { value: 'MS', label: '质谱' },
+]
+
+const matchingMethods: { value: MatchingMethodKey; label: string; desc: string }[] = [
+  { value: 'cosine', label: '余弦相似度', desc: 'Cosine Similarity' },
+  { value: 'euclidean', label: '欧氏距离', desc: 'Euclidean Distance' },
+  { value: 'pearson', label: '皮尔逊相关', desc: 'Pearson Correlation' },
+  { value: 'dot_product', label: '点积', desc: 'Dot Product' },
+]
+
+function getConfidenceLevel(similarity: number): ConfidenceLevel {
+  if (similarity >= 0.85) return 'high'
+  if (similarity >= 0.6) return 'medium'
+  return 'low'
+}
 
 interface SelectedComponent {
   id: string
@@ -43,14 +75,19 @@ function storeToSpectrumData(
 }
 
 export default function DifferencePage() {
-  const { spectra } = useSpectrumStore()
+  const navigate = useNavigate()
+  const { spectra, matchParams, setMatchParams, setSearchResults } = useSpectrumStore()
 
   const [mixtureId, setMixtureId] = useState<string | null>(null)
   const [selectedComponents, setSelectedComponents] = useState<SelectedComponent[]>([])
   const [showComponentDropdown, setShowComponentDropdown] = useState(false)
-  const [baselineMode, setBaselineMode] = useState<'translate' | 'warp'>('translate')
   const [autoPeakDetection, setAutoPeakDetection] = useState(true)
   const [isSearching, setIsSearching] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [searchHits, setSearchHits] = useState<LibrarySearchHit[]>([])
+  const [spectrumType, setSpectrumType] = useState<SpectrumType>('IR')
+  const [topN, setTopN] = useState(10)
+  const [selectedHitId, setSelectedHitId] = useState<string | null>(null)
 
   const spectrumDataList = useMemo(() => spectra.map(storeToSpectrumData), [spectra])
 
@@ -135,10 +172,60 @@ export default function DifferencePage() {
     )
   }
 
-  const handleSearchResidue = () => {
+  const handleSearchResidue = async () => {
+    if (!differenceSpectrum) return
     setIsSearching(true)
-    setTimeout(() => setIsSearching(false), 2000)
+    setSearchError(null)
+    setSearchHits([])
+    setSelectedHitId(null)
+    try {
+      const hits = await searchLibrary(
+        differenceSpectrum.points,
+        matchParams.method,
+        topN,
+        spectrumType,
+      )
+      if (hits.length === 0) {
+        setSearchError(
+          `未在谱库中找到 ${spectrumType} 类型的可比对谱图，请先在谱库管理中导入该类型谱图。`,
+        )
+        return
+      }
+      setSearchHits(hits)
+      setSelectedHitId(hits[0].id)
+      const storeResults: SearchResult[] = hits.map((h) => ({
+        id: h.id,
+        spectrumId: h.spectrumId,
+        name: h.name,
+        similarity: h.similarity,
+        metadata: h.metadata,
+      }))
+      setSearchResults(storeResults)
+    } catch (e) {
+      setSearchError(
+        e instanceof Error ? e.message : '检索失败，请确认后端服务已启动',
+      )
+    } finally {
+      setIsSearching(false)
+    }
   }
+
+  const candidates = useMemo(() => {
+    return searchHits.map((h, idx) => ({
+      id: h.id,
+      name: h.name,
+      similarity: h.similarity,
+      casNumber: (h.metadata?.casNumber as string) || 'N/A',
+      formula: (h.metadata?.formula as string) || 'N/A',
+      spectrumType: (h.metadata?.spectrumType as SpectrumType) || spectrumType,
+      rank: (h.metadata?.rank as number) || idx + 1,
+    }))
+  }, [searchHits, spectrumType])
+
+  const selectedCandidate = useMemo(
+    () => candidates.find((c) => c.id === selectedHitId) || candidates[0] || null,
+    [candidates, selectedHitId]
+  )
 
   return (
     <div className="flex flex-col h-full gap-4 p-6 overflow-auto">
@@ -356,57 +443,259 @@ export default function DifferencePage() {
       </div>
 
       <div className="card p-5">
-        <div className="flex flex-wrap items-center gap-6">
-          <div className="flex items-center gap-3">
-            <label className="label mb-0">基线对齐方式</label>
-            <div className="flex bg-slate-900 rounded-lg p-0.5 border border-slate-700">
-              {(['translate', 'warp'] as const).map((mode) => (
+        <div className="flex items-center gap-2 mb-4">
+          <Search size={18} className="text-brand-400" />
+          <h2 className="text-lg font-semibold text-white">剩余成分检索参数</h2>
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
+          <div>
+            <label className="label">光谱类型</label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {spectrumTypes.map((type) => (
                 <button
-                  key={mode}
-                  onClick={() => setBaselineMode(mode)}
+                  key={type.value}
+                  onClick={() => setSpectrumType(type.value)}
                   className={cn(
-                    'px-3 py-1.5 text-xs font-medium rounded-md transition-all',
-                    baselineMode === mode
-                      ? 'bg-brand-500 text-white shadow-glow-sm'
-                      : 'text-slate-400 hover:text-white'
+                    'px-2 py-2 rounded-lg text-center transition-all border',
+                    spectrumType === type.value
+                      ? 'bg-brand-500/15 text-brand-300 border-brand-500/30'
+                      : 'bg-slate-800/50 text-slate-400 border-slate-700/50 hover:bg-slate-700/50 hover:text-slate-200'
                   )}
                 >
-                  {mode === 'translate' ? '平移' : '弯曲'}
+                  <div className="text-xs font-semibold">{type.value}</div>
+                  <div className="text-[10px] opacity-75 mt-0.5">{type.label}</div>
                 </button>
               ))}
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            <label className="label mb-0">自动峰检测</label>
-            <button
-              onClick={() => setAutoPeakDetection(!autoPeakDetection)}
-              className={cn(
-                'relative w-11 h-6 rounded-full transition-colors',
-                autoPeakDetection ? 'bg-brand-500' : 'bg-slate-700'
-              )}
-            >
-              <span
-                className={cn(
-                  'absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform shadow-md',
-                  autoPeakDetection ? 'left-[22px]' : 'left-0.5'
-                )}
-              />
-            </button>
+          <div>
+            <label className="label">匹配算法</label>
+            <div className="space-y-1.5">
+              {matchingMethods.map((method) => (
+                <button
+                  key={method.value}
+                  onClick={() => setMatchParams({ method: method.value })}
+                  className={cn(
+                    'w-full px-3 py-1.5 rounded-lg text-left transition-all border flex items-center justify-between',
+                    matchParams.method === method.value
+                      ? 'bg-brand-500/10 text-brand-300 border-brand-500/20'
+                      : 'bg-slate-800/50 text-slate-400 border-slate-700/50 hover:bg-slate-700/50 hover:text-slate-200'
+                  )}
+                >
+                  <span className="text-xs font-medium">{method.label}</span>
+                  <span className="text-[10px] text-slate-500 font-mono">{method.desc}</span>
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="flex-1" />
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="label mb-0">返回结果数量 TopN</label>
+              <span className="text-sm font-bold text-brand-400 tabular-nums">{topN}</span>
+            </div>
+            <input
+              type="range"
+              min={5}
+              max={50}
+              step={5}
+              value={topN}
+              onChange={(e) => {
+                const val = parseInt(e.target.value)
+                setTopN(val)
+                setMatchParams({ topK: val })
+              }}
+              className="slider w-full"
+            />
+            <div className="flex justify-between mt-1.5 text-[10px] text-slate-500">
+              <span>5</span>
+              <span>25</span>
+              <span>50</span>
+            </div>
+          </div>
 
-          <button
-            onClick={handleSearchResidue}
-            disabled={!differenceSpectrum || isSearching}
-            className="btn-primary"
-          >
-            <Search size={16} className={cn(isSearching && 'animate-spin')} />
-            {isSearching ? '检索中...' : '对剩余成分进行检索'}
-          </button>
+          <div className="flex flex-col justify-end gap-3">
+            <div className="flex items-center gap-3">
+              <label className="label mb-0">自动峰检测</label>
+              <button
+                onClick={() => setAutoPeakDetection(!autoPeakDetection)}
+                className={cn(
+                  'relative w-11 h-6 rounded-full transition-colors',
+                  autoPeakDetection ? 'bg-brand-500' : 'bg-slate-700'
+                )}
+              >
+                <span
+                  className={cn(
+                    'absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform shadow-md',
+                    autoPeakDetection ? 'left-[22px]' : 'left-0.5'
+                  )}
+                />
+              </button>
+            </div>
+            <button
+              onClick={handleSearchResidue}
+              disabled={!differenceSpectrum || isSearching}
+              className="btn-primary w-full"
+            >
+              {isSearching ? (
+                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+              ) : (
+                <Search size={16} />
+              )}
+              {isSearching ? '检索中...' : '对剩余成分进行检索'}
+            </button>
+          </div>
         </div>
+
+        {searchError && (
+          <div className="mt-4 p-3 rounded-xl bg-red-500/5 border border-red-500/20 flex items-start gap-2">
+            <AlertCircle size={16} className="text-red-400 mt-0.5 shrink-0" />
+            <p className="text-xs text-red-300/90 leading-relaxed">{searchError}</p>
+          </div>
+        )}
       </div>
+
+      {candidates.length > 0 && (
+        <div className="card p-5">
+          <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center gap-2">
+              <ListChecks size={18} className="text-brand-400" />
+              <h2 className="text-lg font-semibold text-white">剩余成分候选命中列表</h2>
+            </div>
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-slate-500">Top {candidates.length} · {matchParams.method}</span>
+              <button
+                onClick={() => navigate('/results')}
+                className="btn-secondary text-xs"
+              >
+                查看完整结果页
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-4">
+            <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+              {candidates.map((candidate) => {
+                const isSelected = selectedCandidate?.id === candidate.id
+                return (
+                  <button
+                    key={candidate.id}
+                    onClick={() => setSelectedHitId(candidate.id)}
+                    className={cn(
+                      'w-full text-left p-4 rounded-xl border transition-all duration-200',
+                      isSelected
+                        ? 'bg-brand-500/10 border-brand-500/30 shadow-glow-sm'
+                        : 'bg-slate-850 border-slate-700/50 hover:bg-slate-800/50 hover:border-slate-600/50'
+                    )}
+                  >
+                    <div className="flex items-start gap-3">
+                      <div
+                        className={cn(
+                          'w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 text-sm font-bold',
+                          candidate.rank === 1
+                            ? 'bg-amber-500/20 text-amber-400'
+                            : candidate.rank <= 3
+                            ? 'bg-slate-700/50 text-slate-300'
+                            : 'bg-slate-800 text-slate-500'
+                        )}
+                      >
+                        {candidate.rank}
+                      </div>
+
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2 mb-1 flex-wrap">
+                          <span className="text-sm font-semibold text-slate-200 truncate">
+                            {candidate.name}
+                          </span>
+                          <SpectrumTypeBadge type={candidate.spectrumType} />
+                          <ConfidenceBadge
+                            level={getConfidenceLevel(candidate.similarity)}
+                          />
+                        </div>
+
+                        <div className="flex items-center gap-3 text-xs text-slate-500 mb-2">
+                          <span className="flex items-center gap-1">
+                            <Hash size={12} />
+                            CAS: {candidate.casNumber}
+                          </span>
+                          <span className="flex items-center gap-1">
+                            <Beaker size={12} />
+                            {candidate.formula}
+                          </span>
+                        </div>
+
+                        <SimilarityBar
+                          value={candidate.similarity * 100}
+                          showLabel={false}
+                          height="sm"
+                        />
+                      </div>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="bg-slate-900/40 rounded-xl p-4 border border-slate-700/50">
+              {selectedCandidate ? (
+                <div className="space-y-3">
+                  <div className="flex items-center gap-3">
+                    <Trophy
+                      size={20}
+                      className={
+                        selectedCandidate.rank === 1
+                          ? 'text-amber-400'
+                          : 'text-slate-500'
+                      }
+                    />
+                    <h5 className="text-base font-bold text-slate-100">
+                      {selectedCandidate.name}
+                    </h5>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="bg-slate-900/50 rounded-lg p-3">
+                      <p className="text-xs text-slate-500 mb-1">CAS 号</p>
+                      <p className="text-sm font-mono text-slate-200">
+                        {selectedCandidate.casNumber}
+                      </p>
+                    </div>
+                    <div className="bg-slate-900/50 rounded-lg p-3">
+                      <p className="text-xs text-slate-500 mb-1">分子式</p>
+                      <p className="text-sm font-mono text-slate-200">
+                        {selectedCandidate.formula}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900/50 rounded-lg p-3">
+                    <p className="text-xs text-slate-500 mb-2">整体相似度</p>
+                    <SimilarityBar value={selectedCandidate.similarity * 100} height="lg" />
+                    <p className="text-xs text-slate-400 mt-2 font-mono">
+                      {(selectedCandidate.similarity * 100).toFixed(2)}%
+                      <span className="ml-2 text-slate-500">
+                        · 置信度: {getConfidenceLevel(selectedCandidate.similarity)}
+                      </span>
+                    </p>
+                  </div>
+
+                  <div className="bg-slate-900/50 rounded-lg p-3">
+                    <p className="text-xs text-slate-500 mb-1">匹配排名</p>
+                    <p className="text-sm font-semibold text-slate-200">
+                      #{selectedCandidate.rank} / {candidates.length}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-sm text-slate-500 text-center py-8">
+                  请选择候选化合物查看详情
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

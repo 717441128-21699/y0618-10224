@@ -24,7 +24,7 @@ import Layout from '@/components/layout/Layout';
 import type { SpectrumData, SpectrumPoint, DetectedPeak } from '@/types/spectrum';
 import { detectPeaks } from '@/utils/spectrum/peakDetection';
 import { matchSpectra } from '@/utils/spectrum/matching';
-import { cn, formatNumber } from '@/lib/utils';
+import { cn, formatNumber, downloadAsCsv } from '@/lib/utils';
 
 function getConfidenceLevel(similarity: number): ConfidenceLevel {
   if (similarity >= 0.85) return 'high';
@@ -166,9 +166,37 @@ export default function ResultsPage() {
   }, [selectedCandidate, queryPoints]);
 
   const handleExportReport = async () => {
+    if (candidates.length === 0) return;
     setIsExporting(true);
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    setIsExporting(false);
+    try {
+      const headers = [
+        '排名',
+        '化合物名称',
+        'CAS号',
+        '分子式',
+        '光谱类型',
+        '相似度',
+        '置信度',
+      ];
+      const rows = candidates.map((c) => [
+        c.rank,
+        c.name,
+        c.casNumber,
+        c.formula,
+        c.spectrumType,
+        (c.similarity * 100).toFixed(2) + '%',
+        getConfidenceLevel(c.similarity),
+      ]);
+      const ts = new Date()
+        .toISOString()
+        .replace(/[:T]/g, '-')
+        .replace(/\..+/, '');
+      downloadAsCsv(rows, `检索报告_${ts}.csv`, headers);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      navigate('/report');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const handleConfirm = () => {
